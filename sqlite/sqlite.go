@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
+	"github.com/marcelomatz/matz-core/ds"
 	_ "modernc.org/sqlite"
 )
 
@@ -30,4 +32,40 @@ func OpenWAL(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
 	}
 	return db, nil
+}
+
+// BloomKeyGuard atua como pre-filtro probabilistico O(1) em memoria na frente de tabelas SQLite,
+// descartando imediatamente leituras de chaves que definitivamente nao existem no banco.
+type BloomKeyGuard struct {
+	mu     sync.RWMutex
+	filter *ds.BloomFilter
+}
+
+// NewBloomKeyGuard cria um guardiao de chaves baseado em ds.BloomFilter.
+func NewBloomKeyGuard(expectedItems int, falsePositiveRate float64) *BloomKeyGuard {
+	return &BloomKeyGuard{
+		filter: ds.NewBloomFilter(expectedItems, falsePositiveRate),
+	}
+}
+
+// RecordKey registra uma chave persistida no filtro Bloom.
+func (g *BloomKeyGuard) RecordKey(key string) {
+	g.mu.Lock()
+	g.filter.Add(key)
+	g.mu.Unlock()
+}
+
+// MayExist retorna false com certeza absoluta quando a chave nao foi registrada (evitando SELECT em disco).
+func (g *BloomKeyGuard) MayExist(key string) bool {
+	g.mu.RLock()
+	ok := g.filter.MayContain(key)
+	g.mu.RUnlock()
+	return ok
+}
+
+// Reset limpa o filtro (por exemplo antes de reconstruir a partir de um scan inicial de chaves).
+func (g *BloomKeyGuard) Reset() {
+	g.mu.Lock()
+	g.filter.Clear()
+	g.mu.Unlock()
 }

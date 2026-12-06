@@ -295,9 +295,10 @@ func TestConcurrencyRateLimitAnomalySamplingCryptoSpatial(t *testing.T) {
 	if seq1 != 1 || len(h1) != 64 || fc.Sequence() != 2 || len(fc.Records()) != 2 || fc.LastHash() == "" || !fc.Verify() {
 		t.Fatalf("forensic chain invalida: seq=%d h=%s", seq1, h1)
 	}
-	fc.records[0].CanonicalPayload = `{"tampered":true}`
-	if fc.Verify() {
-		t.Fatalf("forensic chain adulterada deveria falhar em Verify()")
+	tampered := fc.Records()
+	tampered[0].CanonicalPayload = `{"tampered":true}`
+	if VerifyForensicSnapshot("SEED", tampered, fc.LastHash()) {
+		t.Fatalf("forensic chain adulterada deveria falhar em VerifyForensicSnapshot()")
 	}
 
 	// Spatial Grid + Update + Remove + Polygon
@@ -317,4 +318,55 @@ func TestConcurrencyRateLimitAnomalySamplingCryptoSpatial(t *testing.T) {
 	if !poly.Contains(5, 5, 0) || poly.Contains(15, 5, 0) || poly.Contains(5, 5, 25) {
 		t.Fatalf("polygon contains falhou")
 	}
+}
+
+func TestExpandedFacadeExports(t *testing.T) {
+	s3 := NewS3FIFO[string, int](4)
+	s3.Put("k", 1, 0, 100)
+	bf := NewBloomFilter(64, 0.01)
+	bf.Add("k")
+	bf2 := NewBloomFilterBits(64, 3)
+	if !bf.MayContain("k") || bf2.BitCount() != 64 {
+		t.Fatalf("bloom facade failed")
+	}
+
+	tb := NewTokenBucket(5, 5)
+	tb.Allow("u", 1, 100)
+	cb := NewCircuitBreaker(CircuitBreakerConfig{FailureThreshold: 2})
+	cb.Allow(100)
+	bo := NewExponentialBackoff(BackoffConfig{BaseDelayMs: 50})
+	_ = bo.NextDelayMs(1, func() float64 { return 0.5 })
+
+	act := NewActor(0, 8, func(s *int, m int) { *s += m })
+	act.Close()
+	bus := NewLocalEventBus[string](8, 1)
+	bus.Close()
+	reg := NewModuleRegistry()
+	if _, _, cyc := reg.BootPlan(); len(cyc) != 0 {
+		t.Fatalf("unexpected cycle")
+	}
+
+	pt := NewPieceTable("matz")
+	pt.Insert(4, "-core")
+	_ = MyersDiff([]int{1, 2}, []int{1, 3})
+	_ = MyersDiffLines("a", "b")
+	rt := NewRadixTree[int]()
+	rt.Insert("cmd", 1)
+	_, _ = FuzzyMatch("mc", pt.Text())
+	_ = FuzzyRank("mc", []string{"matz-core"}, func(s string) string { return s }, 5)
+	bm := NewBM25Index(1.2, 0.75)
+	bm.Upsert("d1", "matz core algorithms")
+
+	mt := NewMerkleTree([]string{"a", "b"})
+	pr, _ := mt.GenerateProof(0)
+	if !VerifyMerkleProof("a", pr, mt.RootHash()) || len(DiffMerkleLeaves(mt, mt)) != 0 {
+		t.Fatalf("merkle facade failed")
+	}
+	hlc := NewHLC("n1", 5000)
+	ts := hlc.Now(1000)
+	if _, err := ParseHLCTimestamp(ts.String()); err != nil {
+		t.Fatalf("hlc facade failed: %v", err)
+	}
+	mad := NewMADDetector(5, 3.5)
+	mad.Observe(10)
 }

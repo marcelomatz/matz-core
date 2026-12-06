@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aymanbagabas/go-pty"
 	"github.com/google/uuid"
@@ -31,7 +33,11 @@ type ptySession struct {
 	cwd    string
 	ptm    pty.Pty
 	cmd    *pty.Cmd
+	pid    int
 	closed atomic.Bool
+
+	// exitCode e preenchido por watchExit quando o processo termina (-1 = desconhecido).
+	exitCode atomic.Int32
 }
 
 // Manager manages concurrent PTY sessions across MyTerm, Heapi, and byCode.
@@ -39,6 +45,18 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]*ptySession
 	emit     EventEmitter
+	opts     Options
+}
+
+// Options configura comportamentos opcionais e aditivos do Manager.
+// O valor zero preserva o comportamento historico (dois eventos por chunk, sem batching).
+type Options struct {
+	// Unified emite somente "terminal:data" e "terminal:exit" (sem os eventos
+	// legados "terminal-output:<id>" e "terminal-exit:<id>").
+	Unified bool
+	// BatchWindow agrupa a saida de cada sessao nesta janela antes de emitir
+	// (ex.: 8ms). Zero emite imediatamente a cada leitura.
+	BatchWindow time.Duration
 }
 
 // NewManager creates a new cross-platform PTY session manager.
@@ -47,6 +65,13 @@ func NewManager(emitter EventEmitter) *Manager {
 		sessions: make(map[string]*ptySession),
 		emit:     emitter,
 	}
+}
+
+// NewManagerWithOptions cria um Manager com Options explicitas.
+func NewManagerWithOptions(emitter EventEmitter, opts Options) *Manager {
+	m := NewManager(emitter)
+	m.opts = opts
+	return m
 }
 
 // SetEmitter sets or updates the event emitter callback.
@@ -67,8 +92,13 @@ func (m *Manager) emitEvent(name string, data any) {
 
 // CreateSession starts a new PTY session with an auto-generated UUID and returns its ID.
 func (m *Manager) CreateSession(shell, cwd string, cols, rows int) (string, error) {
+	return m.CreateSessionWithEnv(shell, cwd, cols, rows, nil)
+}
+
+// CreateSessionWithEnv starts a new PTY session injecting ephemeral extraEnv variables into the child process.
+func (m *Manager) CreateSessionWithEnv(shell, cwd string, cols, rows int, extraEnv map[string]string) (string, error) {
 	id := uuid.New().String()
-	if err := m.StartSession(id, shell, cwd, cols, rows); err != nil {
+	if err := m.StartSessionWithEnv(id, shell, cwd, cols, rows, extraEnv); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -76,6 +106,11 @@ func (m *Manager) CreateSession(shell, cwd string, cols, rows int) (string, erro
 
 // StartSession starts a PTY session with an explicit session ID.
 func (m *Manager) StartSession(sessionID, shell, cwd string, cols, rows int) error {
+	return m.StartSessionWithEnv(sessionID, shell, cwd, cols, rows, nil)
+}
+
+// StartSessionWithEnv starts a PTY session with an explicit session ID and optional in-memory Vault environment variables.
+func (m *Manager) StartSessionWithEnv(sessionID, shell, cwd string, cols, rows int, extraEnv map[string]string) error {
 	if !IsAllowedShell(shell) {
 		return fmt.Errorf("rejected unknown shell %q", shell)
 	}
@@ -86,6 +121,7 @@ func (m *Manager) StartSession(sessionID, shell, cwd string, cols, rows int) err
 	m.mu.Lock()
 	if old, exists := m.sessions[sessionID]; exists {
 		old.closed.Store(true)
+		_ = KillTree(old.pid)
 		_ = old.ptm.Close()
 		delete(m.sessions, sessionID)
 	}
@@ -106,7 +142,13 @@ func (m *Manager) StartSession(sessionID, shell, cwd string, cols, rows int) err
 	}
 
 	cmd := ptm.Command(shell, args...)
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	envSlice := append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	for k, v := range extraEnv {
+		if strings.TrimSpace(k) != "" {
+			envSlice = append(envSlice, k+"="+v)
+		}
+	}
+	cmd.Env = envSlice
 
 	resolvedCwd := resolveCwd(cwd)
 	if resolvedCwd != "" {
@@ -125,45 +167,90 @@ func (m *Manager) StartSession(sessionID, shell, cwd string, cols, rows int) err
 		ptm:   ptm,
 		cmd:   cmd,
 	}
+	if cmd.Process != nil {
+		sess.pid = cmd.Process.Pid
+	}
 
 	m.mu.Lock()
 	m.sessions[sessionID] = sess
 	m.mu.Unlock()
 
-	go func() {
-		buf := make([]byte, 32768)
-		for {
-			n, readErr := ptm.Read(buf)
-			if n > 0 {
-				chunk := string(buf[:n])
-				// Emit both scoped event (MyTerm/byCode style) and payload map (Heapi style)
-				m.emitEvent("terminal-output:"+sessionID, chunk)
-				m.emitEvent("terminal:data", map[string]string{
-					"sessionID": sessionID,
-					"data":      chunk,
-				})
-			}
-			if readErr != nil {
-				if !sess.closed.Load() {
-					exitMsg := ""
-					if readErr != io.EOF {
-						exitMsg = readErr.Error()
-					}
-					m.emitEvent("terminal-exit:"+sessionID, exitMsg)
-					m.emitEvent("terminal:exit", map[string]string{
-						"sessionID": sessionID,
-						"error":     exitMsg,
-					})
-				}
-				m.mu.Lock()
-				delete(m.sessions, sessionID)
-				m.mu.Unlock()
-				return
-			}
-		}
-	}()
+	sess.exitCode.Store(-1)
+	go m.watchExit(sess)
+	go m.pumpOutput(sess)
 
 	return nil
+}
+
+// pumpOutput le o PTY, decodifica UTF-8 preservando fronteiras, agrupa a saida
+// e emite eventos. Ao terminar, publica o evento de saida com o codigo de retorno.
+func (m *Manager) pumpOutput(sess *ptySession) {
+	sessionID := sess.id
+	emitChunk := func(chunk string) {
+		if !m.opts.Unified {
+			m.emitEvent("terminal-output:"+sessionID, chunk)
+		}
+		m.emitEvent("terminal:data", map[string]string{
+			"sessionID": sessionID,
+			"data":      chunk,
+		})
+	}
+	batch := newOutputBatcher(m.opts.BatchWindow, emitChunk)
+	var dec UTF8Carry
+	buf := make([]byte, 32768)
+	for {
+		n, readErr := sess.ptm.Read(buf)
+		if n > 0 {
+			batch.Add(dec.Decode(buf[:n]))
+		}
+		if readErr != nil {
+			batch.Add(dec.Flush())
+			batch.Flush()
+			if !sess.closed.Load() {
+				exitMsg := ""
+				if readErr != io.EOF {
+					exitMsg = readErr.Error()
+				}
+				code := int(sess.exitCode.Load())
+				if !m.opts.Unified {
+					m.emitEvent("terminal-exit:"+sessionID, exitMsg)
+				}
+				m.emitEvent("terminal:exit", map[string]string{
+					"sessionID": sessionID,
+					"error":     exitMsg,
+					"exitCode":  strconv.Itoa(code),
+				})
+			}
+			m.mu.Lock()
+			if cur, ok := m.sessions[sessionID]; ok && cur == sess {
+				delete(m.sessions, sessionID)
+			}
+			m.mu.Unlock()
+			return
+		}
+	}
+}
+
+// exitDrainDelay da tempo para a saida residual do processo ser lida antes de
+// fechar o pseudo-console (no ConPTY o pipe de leitura so fecha com o PTY).
+const exitDrainDelay = 150 * time.Millisecond
+
+// watchExit aguarda o fim natural do processo, registra o codigo de saida e
+// fecha o PTY para destravar a leitura. Sem isso, no Windows o leitor nunca
+// recebe EOF quando o shell encerra por conta propria (ex.: "exit").
+func (m *Manager) watchExit(sess *ptySession) {
+	if sess.cmd == nil {
+		return
+	}
+	_ = sess.cmd.Wait()
+	if sess.cmd.ProcessState != nil {
+		sess.exitCode.Store(int32(sess.cmd.ProcessState.ExitCode()))
+	}
+	if sess.closed.Load() {
+		return
+	}
+	time.Sleep(exitDrainDelay)
+	_ = sess.ptm.Close()
 }
 
 // Write sends input keystrokes to the PTY session.
@@ -206,8 +293,11 @@ func (m *Manager) CloseSession(sessionID string) error {
 		return nil
 	}
 	sess.closed.Store(true)
+	_ = KillTree(sess.pid)
 	err := sess.ptm.Close()
-	m.emitEvent("terminal-exit:"+sessionID, "")
+	if !m.opts.Unified {
+		m.emitEvent("terminal-exit:"+sessionID, "")
+	}
 	return err
 }
 
@@ -223,6 +313,7 @@ func (m *Manager) CloseAll() {
 
 	for _, s := range all {
 		s.closed.Store(true)
+		_ = KillTree(s.pid)
 		_ = s.ptm.Close()
 	}
 }
@@ -265,4 +356,15 @@ func resolveCwd(cwd string) string {
 		}
 	}
 	return cwd
+}
+
+// Pid devolve o PID do processo do shell da sessao (aditivo; usado para ler o diretorio atual do processo).
+func (m *Manager) Pid(sessionID string) (int, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok || sess.pid == 0 {
+		return 0, false
+	}
+	return sess.pid, true
 }

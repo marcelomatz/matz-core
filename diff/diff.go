@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/marcelomatz/matz-core/text"
 )
 
 // LineKind identifica o tipo de linha em um diff.
@@ -223,86 +225,36 @@ func ParseUnifiedDiff(raw string) DiffSummary {
 	}
 }
 
-// ComputeLineDiff calcula o diff linha-a-linha entre dois textos usando programação dinâmica LCS.
+// ComputeLineDiff calcula o diff linha-a-linha minimo entre dois textos usando o algoritmo de Myers O((N+M)D)
+// de matz-core/text, eliminando alocacoes quadraticas O(M*N) em arquivos grandes.
 func ComputeLineDiff(oldText, newText string) []DiffLine {
-	oldText = strings.ReplaceAll(oldText, "\r\n", "\n")
-	newText = strings.ReplaceAll(newText, "\r\n", "\n")
-
-	var oldLines, newLines []string
-	if oldText != "" {
-		oldLines = strings.Split(oldText, "\n")
+	edits := text.MyersDiffLines(oldText, newText)
+	if len(edits) == 0 {
+		return nil
 	}
-	if newText != "" {
-		newLines = strings.Split(newText, "\n")
-	}
-
-	m, n := len(oldLines), len(newLines)
-	dp := make([][]int, m+1)
-	for i := range dp {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if oldLines[i] == newLines[j] {
-				dp[i][j] = 1 + dp[i+1][j+1]
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
-		}
-	}
-
-	var result []DiffLine
-	i, j := 0, 0
-	oldNum, newNum := 1, 1
-	for i < m && j < n {
-		if oldLines[i] == newLines[j] {
+	result := make([]DiffLine, 0, len(edits))
+	for _, ed := range edits {
+		switch ed.Kind {
+		case text.DiffEqual:
 			result = append(result, DiffLine{
 				Kind:    LineContext,
-				OldLine: oldNum,
-				NewLine: newNum,
-				Content: oldLines[i],
+				OldLine: ed.OldIndex + 1,
+				NewLine: ed.NewIndex + 1,
+				Content: ed.Value,
 			})
-			i++
-			j++
-			oldNum++
-			newNum++
-		} else if dp[i+1][j] >= dp[i][j+1] {
+		case text.DiffDelete:
 			result = append(result, DiffLine{
 				Kind:    LineDel,
-				OldLine: oldNum,
-				Content: oldLines[i],
+				OldLine: ed.OldIndex + 1,
+				Content: ed.Value,
 			})
-			i++
-			oldNum++
-		} else {
+		case text.DiffInsert:
 			result = append(result, DiffLine{
 				Kind:    LineAdd,
-				NewLine: newNum,
-				Content: newLines[j],
+				NewLine: ed.NewIndex + 1,
+				Content: ed.Value,
 			})
-			j++
-			newNum++
 		}
-	}
-	for i < m {
-		result = append(result, DiffLine{
-			Kind:    LineDel,
-			OldLine: oldNum,
-			Content: oldLines[i],
-		})
-		i++
-		oldNum++
-	}
-	for j < n {
-		result = append(result, DiffLine{
-			Kind:    LineAdd,
-			NewLine: newNum,
-			Content: newLines[j],
-		})
-		j++
-		newNum++
 	}
 	return result
 }

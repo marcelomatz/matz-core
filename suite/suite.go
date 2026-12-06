@@ -18,12 +18,13 @@ import (
 type ProductID string
 
 const (
-	ProductMatz   ProductID = "matz"
-	ProductHeapi  ProductID = "heapi"
-	ProductMyTerm ProductID = "myterm"
-	ProductWrittt ProductID = "writtt"
-	ProductByCode ProductID = "bycode"
-	ProductAdmin  ProductID = "matz-admin"
+	ProductMatz       ProductID = "matz"
+	ProductHeapi      ProductID = "heapi"
+	ProductMyTerm     ProductID = "myterm"
+	ProductWrittt     ProductID = "writtt"
+	ProductByCode     ProductID = "bycode"
+	ProductPowerllama ProductID = "powerllama"
+	ProductAdmin      ProductID = "matz-admin"
 )
 
 // FindWorkspaceRoot resolves the local workspace root directory via environment or working directory.
@@ -114,11 +115,12 @@ func LaunchSuiteApp(product ProductID, args ...string) error {
 	// Fallback 1: check sibling workspace binary locations resolved via FindWorkspaceRoot()
 	wsRoot := FindWorkspaceRoot()
 	workspaceBins := map[ProductID][]string{
-		ProductMatz:   {filepath.Join(wsRoot, "matz-hub", "matz-hub.exe"), filepath.Join(wsRoot, "matz-hub", "build", "bin", "matz-hub.exe")},
-		ProductHeapi:  {filepath.Join(wsRoot, "Heapi", "heapi.exe"), filepath.Join(wsRoot, "Heapi", "build", "bin", "heapi.exe")},
-		ProductMyTerm: {filepath.Join(wsRoot, "myterm", "myterm.exe"), filepath.Join(wsRoot, "myterm", "build", "bin", "myterm.exe")},
-		ProductWrittt: {filepath.Join(wsRoot, "writtt", "writtt.exe"), filepath.Join(wsRoot, "writtt", "build", "bin", "writtt.exe")},
-		ProductByCode: {filepath.Join(wsRoot, "bycode", "byCode.exe"), filepath.Join(wsRoot, "bycode", "build", "bin", "byCode.exe")},
+		ProductMatz:       {filepath.Join(wsRoot, "matz-hub", "matz-hub.exe"), filepath.Join(wsRoot, "matz-hub", "build", "bin", "matz-hub.exe")},
+		ProductHeapi:      {filepath.Join(wsRoot, "Heapi", "heapi.exe"), filepath.Join(wsRoot, "Heapi", "build", "bin", "heapi.exe")},
+		ProductMyTerm:     {filepath.Join(wsRoot, "myterm", "myterm.exe"), filepath.Join(wsRoot, "myterm", "build", "bin", "myterm.exe")},
+		ProductWrittt:     {filepath.Join(wsRoot, "writtt", "writtt.exe"), filepath.Join(wsRoot, "writtt", "build", "bin", "writtt.exe")},
+		ProductByCode:     {filepath.Join(wsRoot, "bycode", "byCode.exe"), filepath.Join(wsRoot, "bycode", "build", "bin", "byCode.exe")},
+		ProductPowerllama: {filepath.Join(wsRoot, "powerllama", "powerllama.exe"), filepath.Join(wsRoot, "powerllama", "build", "bin", "powerllama.exe"), `D:\powerllama\powerllama.exe`},
 	}
 	if paths, ok := workspaceBins[product]; ok {
 		for _, p := range paths {
